@@ -1,189 +1,376 @@
-import time
+import logging
 import os
-import re
 import queue
-import requests
+import re
 import threading
+import time
 from collections import defaultdict
-from watchdog.observers.polling import PollingObserver as Observer  # Ổn định trên Windows
-from watchdog.events import FileSystemEventHandler
+from typing import Dict, List, Tuple
 
-# Import module tường lửa Zero-Trust đã viết ở Tuần 2 (Tiên)
+import requests
+from watchdog.events import FileSystemEventHandler
+from watchdog.observers.polling import PollingObserver
+
 from firewall_manager import block_ip
 
 # ==================== CẤU HÌNH HỆ THỐNG ====================
-# Địa chỉ IP và Endpoint Backend FastAPI của Giàu (Cần thay đổi IP thực tế trong mạng LAN)
-import os
-BACKEND_URL = os.getenv("NIDS_API_BASE", "http://127.0.0.1:8000").rstrip("/") + "/api/alerts/trigger"
+BACKEND_BASE_URL = os.getenv("NIDS_API_BASE", "http://192.168.64.137:8000").rstrip("/")
+BACKEND_ALERT_URL = f"{BACKEND_BASE_URL}/api/alerts/trigger"
+BACKEND_CONFIG_URL = f"{BACKEND_BASE_URL}/api/config/thresholds"
+BACKEND_BLOCK_URL = f"{BACKEND_BASE_URL}/api/blacklist"
+BACKEND_TRAFFIC_URL = f"{BACKEND_BASE_URL}/api/logs/traffic"
 
-# Cấu hình ngưỡng an toàn (Thresholds) theo đề tài[cite: 1]
-AUTH_FAIL_THRESHOLD = 25   
-SPAM_FAIL_THRESHOLD = 25   
+HMAIL_LOG_DIR = os.getenv("HMAIL_LOG_DIR", r"C:\Program Files (x86)\hMailServer\Logs")
 
-# Bộ nhớ tạm theo dõi vi phạm theo cơ chế Sliding Window: { ip: [timestamp1, timestamp2, ...] }
-auth_violations = defaultdict(list)
-spam_violations = defaultdict(list)
+DEFAULT_AUTH_THRESHOLD = int(os.getenv("DEFAULT_AUTH_THRESHOLD", "25"))
+DEFAULT_SPAM_THRESHOLD = int(os.getenv("DEFAULT_SPAM_THRESHOLD", "25"))
 
-# Hàng đợi bất đồng bộ (Async Queue) để gửi HTTP Request ngầm báo động sang Backend, tránh nghẽn luồng
-request_queue = queue.Queue()
+WINDOW_SECONDS = 60
+CONFIG_SYNC_INTERVAL = 10
+TRAFFIC_FLUSH_INTERVAL = 2
+BLOCK_COOLDOWN_SECONDS = 30
+REQUEST_TIMEOUT = 3
 
-def background_request_worker():
-    """Luồng ngầm liên tục xử lý các request gửi cảnh báo sang Backend của Giàu"""
-    while True:
-        url, payload = request_queue.get()
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%H:%M:%S",
+)
+logger = logging.getLogger("host_nids")
+
+# ==================== TRẠNG THÁI DÙNG CHUNG ====================
+state_lock = threading.Lock()
+current_thresholds = {
+    "auth_fail_threshold": DEFAULT_AUTH_THRESHOLD,
+    "spam_fail_threshold": DEFAULT_SPAM_THRESHOLD,
+}
+
+auth_violations: Dict[str, List[float]] = defaultdict(list)
+spam_violations: Dict[str, List[float]] = defaultdict(list)
+mail_from_violations: Dict[str, List[float]] = defaultdict(list)
+recent_blocked_at: Dict[str, float] = {}
+
+# Đếm sự kiện/lưu lượng ở tầng ứng dụng theo (ip_source, port_target) để đẩy lên /api/logs/traffic
+traffic_counters: Dict[Tuple[str, int], int] = defaultdict(int)
+
+request_queue: queue.Queue = queue.Queue()
+stop_event = threading.Event()
+
+
+def infer_port_from_protocol(protocol: str, log_message: str) -> int:
+    """Suy ra port dịch vụ Mail phổ biến từ protocol hoặc nội dung log."""
+    proto = protocol.upper()
+    msg_upper = log_message.upper()
+    if "POP3" in proto:
+        return 995 if "SSL" in proto or "TLS" in proto else 110
+    if "IMAP" in proto:
+        return 993 if "SSL" in proto or "TLS" in proto else 143
+    if "SMTP" in proto:
+        if "587" in msg_upper:
+            return 587
+        if "465" in msg_upper or "SSL" in proto or "TLS" in proto:
+            return 465
+        return 25
+    return 25
+
+
+def clean_old_timestamps(timestamps: List[float], now: float) -> List[float]:
+    """Giữ các mốc thời gian trong cửa sổ trượt WINDOW_SECONDS (60s)."""
+    return [t for t in timestamps if now - t <= WINDOW_SECONDS]
+
+
+def get_thresholds_snapshot() -> Tuple[int, int]:
+    with state_lock:
+        return (
+            current_thresholds["auth_fail_threshold"],
+            current_thresholds["spam_fail_threshold"],
+        )
+
+
+def enqueue_request(url: str, payload: dict) -> None:
+    request_queue.put((url, payload))
+
+
+# ==================== ĐỒNG BỘ BACKEND ====================
+def fetch_thresholds_loop() -> None:
+    """Luồng nền định kỳ lấy cấu hình ngưỡng từ FastAPI."""
+    session = requests.Session()
+    while not stop_event.is_set():
         try:
-            response = requests.post(url, json=payload, timeout=3)
-            if response.ok:
-                print(f"[🔥 TRIGGER] Đã đẩy cảnh báo '{payload.get('attack_type')}' của IP {payload.get('ip_source')} sang Backend thành công!")
+            resp = session.get(BACKEND_CONFIG_URL, timeout=REQUEST_TIMEOUT)
+            if resp.ok:
+                body = resp.json()
+                data = body.get("data") if isinstance(body, dict) and isinstance(body.get("data"), dict) else body
+                if isinstance(data, dict):
+                    auth_raw = data.get("auth_fail_threshold", data.get("AUTH_FAIL_THRESHOLD"))
+                    spam_raw = data.get("spam_fail_threshold", data.get("SPAM_FAIL_THRESHOLD"))
+
+                    with state_lock:
+                        if auth_raw is not None:
+                            current_thresholds["auth_fail_threshold"] = max(1, int(auth_raw))
+                        if spam_raw is not None:
+                            current_thresholds["spam_fail_threshold"] = max(1, int(spam_raw))
+        except Exception as exc:
+            logger.debug("Chưa đồng bộ được thresholds từ Backend: %s", exc)
+
+        stop_event.wait(CONFIG_SYNC_INTERVAL)
+    session.close()
+
+
+def flush_traffic_loop() -> None:
+    """Luồng nền gom lưu lượng theo chu kỳ và đẩy tới POST /api/logs/traffic."""
+    while not stop_event.is_set():
+        stop_event.wait(TRAFFIC_FLUSH_INTERVAL)
+        with state_lock:
+            if not traffic_counters:
+                continue
+            batch = dict(traffic_counters)
+            traffic_counters.clear()
+
+        for (ip_source, port_target), packet_count in batch.items():
+            payload = {
+                "ip_source": ip_source,
+                "port_target": port_target,
+                "packet_count": packet_count,
+            }
+            enqueue_request(BACKEND_TRAFFIC_URL, payload)
+
+
+def background_request_worker() -> None:
+    """Luồng nền gửi bất đồng bộ alert, blacklist và traffic log tới Backend."""
+    session = requests.Session()
+    while not stop_event.is_set():
+        try:
+            url, payload = request_queue.get(timeout=0.5)
+        except queue.Empty:
+            continue
+
+        try:
+            resp = session.post(url, json=payload, timeout=REQUEST_TIMEOUT)
+            if resp.ok:
+                logger.info("[API SYNC] %s -> %s", url, payload)
             else:
-                print(
-                    f"[-] Backend từ chối alert "
-                    f"({response.status_code}): {response.text}"
+                logger.warning(
+                    "[API REJECT] %s (HTTP %s): %s",
+                    url,
+                    resp.status_code,
+                    resp.text.strip(),
                 )
-        except requests.RequestException as e:
-            print(f"[-] Không thể kết nối tới Backend của Giàu: {e}")
+        except requests.RequestException as exc:
+            logger.warning("[API ERROR] Không thể gửi tới %s: %s", url, exc)
         finally:
             request_queue.task_done()
+    session.close()
 
-# Khởi chạy luồng worker ngầm
-t_worker = threading.Thread(target=background_request_worker, daemon=True)
-t_worker.start()
 
-def clean_old_timestamps(violation_list):
-    """Xóa các mốc thời gian quá 1 phút (60 giây) để tính tần suất theo cơ chế Sliding Window[cite: 1]"""
+# ==================== ZERO-TRUST ENFORCER ====================
+def trigger_alert_and_block(ip_source: str, attack_type: str, total_faults: int) -> None:
+    """Chặn IP ngay trên Windows Firewall rồi đẩy cảnh báo & blacklist sang Backend."""
     now = time.time()
-    return [t for t in violation_list if now - t <= 60]
+    with state_lock:
+        last_block = recent_blocked_at.get(ip_source, 0.0)
+        if now - last_block < BLOCK_COOLDOWN_SECONDS:
+            logger.info("[COOLDOWN] IP %s vừa được xử lý gần đây, bỏ qua chặn trùng.", ip_source)
+            return
+        recent_blocked_at[ip_source] = now
 
-def trigger_alert_and_block(ip_source, attack_type, total_faults):
-    """Hàm thực thi Zero-Trust Tuần 5: Khóa IP trên Windows Firewall trước, đẩy báo động Backend sau"""
-    print(f"\n[🛡️ ZERO-TRUST ENFORCER] Phát hiện tấn công từ IP: {ip_source} ({attack_type})!")
-    print(f"[🛡️ ENFORCER] Đang tự động kích hoạt tường lửa cô lập IP tại Windows Defender Firewall...")
-    
-    # 1. Gọi module Firewall (Tuần 2) để khóa cứng IP tức thời tại tầng hệ điều hành
-    firewall_success = block_ip(ip_source)
-    if firewall_success:
-        print(f"[+ SUCCESS] IP {ip_source} đã bị chặn vĩnh viễn/tạm thời tại Windows Firewall (Rule Blacklist).[cite: 2]")
+    logger.critical("[ZERO-TRUST] Phát hiện %s từ IP %s (số lần: %d)", attack_type, ip_source, total_faults)
+
+    firewall_ok = False
+    try:
+        firewall_ok = bool(block_ip(ip_source))
+    except Exception as exc:
+        logger.error("[FIREWALL ERROR] Lỗi khi gọi block_ip(%s): %s", ip_source, exc)
+
+    if firewall_ok:
+        logger.info("[FIREWALL] Đã chặn IP %s trên Windows Defender Firewall.", ip_source)
     else:
-        print(f"[-] Cảnh báo: Không thể khóa IP {ip_source} trên Windows Firewall (Hãy kiểm tra quyền Administrator).")
+        logger.warning("[FIREWALL] Không thể chặn IP %s (kiểm tra quyền Administrator hoặc Rule).", ip_source)
 
-    # 2. Chuẩn bị payload báo động gửi sang Backend để lưu DB và kích hoạt WebSocket Real-time[cite: 2]
-    payload = {
+    alert_payload = {
         "ip_source": ip_source,
         "attack_type": attack_type,
         "severity": "high",
-        "threshold_value": total_faults
+        "threshold_value": total_faults,
     }
-    
-    # Đẩy vào hàng đợi bất đồng bộ để gọi API sang máy Giàu không làm nghẽn luồng đọc log[cite: 1]
-    request_queue.put((BACKEND_URL, payload))
+    enqueue_request(BACKEND_ALERT_URL, alert_payload)
 
-def parse_hmail_log_line(line_clean):
-    """Phân tích cú pháp dòng log hMailServer, kiểm tra ngưỡng và kích hoạt cơ chế Zero-Trust[cite: 1]"""
-    now = time.time()
-    
-    # Biểu thức Regex bóc tách cấu trúc log chuẩn Extended của hMailServer[cite: 1]
-    # Mẫu: "POP3D" 13108 230 "2026-11-02 16:34:35.501" "10.20.0.147" "SENT: -ERR Invalid user name or password."
-    log_pattern = r'^"([^"]+)"\s+\d+\s+\d+\s+"([^"]+)"\s+"([^"]+)"\s+"([^"]+)"'
-    match = re.match(log_pattern, line_clean)
-    
-    if match:
-        protocol, log_time, ip_source, log_message = match.groups()
-        
-        # Bỏ qua các kết nối từ vòng lặp nội bộ
-        if ip_source in ["127.0.0.1", "::1"]:
-            return
-
-        # KỊCH BẢN 1: Phát hiện Brute-force mật khẩu (POP3D hoặc SMTPI)[cite: 1, 2]
-        if "Invalid user name or password" in log_message or "Authentication failed" in log_message:
-            auth_violations[ip_source] = clean_old_timestamps(auth_violations[ip_source])
-            auth_violations[ip_source].append(now)
-            
-            total_faults = len(auth_violations[ip_source])
-            print(f"[⚠️ WARNING] IP {ip_source} đăng nhập lỗi lần {total_faults}/60s")
-            
-            if total_faults > AUTH_FAIL_THRESHOLD:
-                print(f"[🚨 CRITICAL] IP {ip_source} VƯỢT NGƯỠNG BRUTE-FORCE MẬT KHẨU!")
-                trigger_alert_and_block(ip_source, "Brute-force Mật khẩu", total_faults)
-                auth_violations[ip_source].clear()
-
-        # KỊCH BẢN 2: Phát hiện Spam Mail / Directory Harvest Attack (Mã lỗi 550)[cite: 1, 2]
-        elif "550 Unknown user" in log_message:
-            spam_violations[ip_source] = clean_old_timestamps(spam_violations[ip_source])
-            spam_violations[ip_source].append(now)
-            
-            total_spam_faults = len(spam_violations[ip_source])
-            print(f"[⚠️ WARNING] IP {ip_source} kích hoạt mã lỗi 550 lần {total_spam_faults}/60s")
-            
-            if total_spam_faults > SPAM_FAIL_THRESHOLD:
-                print(f"[🚨 CRITICAL] IP {ip_source} VƯỢT NGƯỠNG SPAM MAIL (SMTP ABUSE)!")
-                trigger_alert_and_block(ip_source, "Spam Mail (SMTP Abuse)", total_spam_faults)
-                spam_violations[ip_source].clear()
+    blacklist_payload = {
+        "ip_address": ip_source,
+        "reason_blocked": f"{attack_type} (Vượt ngưỡng: {total_faults})",
+        "status_active": 1,
+    }
+    enqueue_request(BACKEND_BLOCK_URL, blacklist_payload)
 
 
-class MailLogHandler(FileSystemEventHandler):
-    def __init__(self, log_dir):
-        self.log_dir = log_dir
-        self.file_positions = {} # Lưu vị trí con trỏ file cuối cùng đã đọc
-
-    def on_modified(self, event):
-        # Chỉ xử lý file có phần mở rộng .log
-        if not event.is_directory and event.src_path.endswith('.log'):
-            self.read_new_lines(event.src_path)
-
-    def read_new_lines(self, file_path):
-        """Hàm đọc các dòng văn bản mới xuất hiện theo thời gian thực (Real-time Tail)[cite: 1]"""
-        try:
-            if file_path not in self.file_positions:
-                # Đặt con trỏ ở cuối file để chỉ đọc các dòng log phát sinh sau khi khởi động
-                self.file_positions[file_path] = os.path.getsize(file_path)
-                return
-
-            current_size = os.path.getsize(file_path)
-            
-            # Nếu file bị reset hoặc xóa nội dung (dung lượng nhỏ hơn vị trí cũ)
-            if current_size < self.file_positions[file_path]:
-                self.file_positions[file_path] = 0
-
-            if current_size == self.file_positions[file_path]:
-                return
-
-            with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                f.seek(self.file_positions[file_path])
-                lines = f.readlines()
-                self.file_positions[file_path] = f.tell()
-
-            for line in lines:
-                line_clean = line.strip()
-                if line_clean:
-                    # Phân tích dòng log qua bộ não NIDS Host-based
-                    parse_hmail_log_line(line_clean)
-                    
-        except Exception as e:
-            print(f"[-] Lỗi đọc file log: {e}")
+# ==================== LOG PARSER ====================
+LOG_LINE_REGEX = re.compile(r'^"([^"]+)"\s+\d+\s+\d+\s+"([^"]+)"\s+"([^"]+)"\s+"([^"]+)"')
+AUTH_ERROR_PATTERNS = ("invalid user name or password", "invalid username or password", "authentication failed")
+SPAM_550_PATTERNS = ("550 unknown user", "550 user unknown")
 
 
-def start_host_nids():
-    path_to_watch = r"C:\Program Files (x86)\hMailServer\Logs"
-    if not os.path.exists(path_to_watch):
-        print(f"[-] Thư mục log không tồn tại: {path_to_watch}. Hãy kiểm tra lại đường dẫn hMailServer!")
+def record_violation(
+    store: Dict[str, List[float]],
+    ip_source: str,
+    threshold: int,
+    label: str,
+    attack_type: str,
+    now: float,
+) -> None:
+    with state_lock:
+        cleaned = clean_old_timestamps(store[ip_source], now)
+        cleaned.append(now)
+        store[ip_source] = cleaned
+        count = len(cleaned)
+
+        logger.warning(
+            "[%s] IP %s: %d/%ds (Ngưỡng: %d)",
+            label,
+            ip_source,
+            count,
+            WINDOW_SECONDS,
+            threshold,
+        )
+
+        if count > threshold:
+            store[ip_source].clear()
+            should_trigger = True
+        else:
+            should_trigger = False
+
+    if should_trigger:
+        trigger_alert_and_block(ip_source, attack_type, count)
+
+
+def parse_hmail_log_line(line_clean: str) -> None:
+    """Phân tích dòng log hMailServer, ghi nhận lưu lượng và kiểm tra ngưỡng tấn công."""
+    match = LOG_LINE_REGEX.match(line_clean)
+    if not match:
         return
 
-    print(f"[*] Module Host-based NIDS đang giám sát thư mục: {path_to_watch}")
-    print(f"[*] Cơ chế Zero-Trust Enforcer đã được kích hoạt (Tự động chặn Windows Firewall khi vượt ngưỡng).[cite: 2]")
-    event_handler = MailLogHandler(path_to_watch)
-    
-    # Sử dụng PollingObserver để đảm bảo bắt sự kiện ổn định trên Windows[cite: 1]
-    observer = Observer()
-    observer.schedule(event_handler, path=path_to_watch, recursive=False)
+    protocol, _log_time, ip_source, log_message = match.groups()
+    ip_source = ip_source.strip()
+    if ip_source in ("127.0.0.1", "::1", ""):
+        return
+
+    now = time.time()
+    port_target = infer_port_from_protocol(protocol, log_message)
+
+    with state_lock:
+        traffic_counters[(ip_source, port_target)] += 1
+
+    auth_threshold, spam_threshold = get_thresholds_snapshot()
+    msg_lower = log_message.lower()
+
+    if any(pat in msg_lower for pat in AUTH_ERROR_PATTERNS):
+        record_violation(
+            store=auth_violations,
+            ip_source=ip_source,
+            threshold=auth_threshold,
+            label="AUTH FAIL",
+            attack_type="Brute-force Mật khẩu",
+            now=now,
+        )
+    elif "mail from" in msg_lower:
+        record_violation(
+            store=mail_from_violations,
+            ip_source=ip_source,
+            threshold=spam_threshold,
+            label="MAIL FROM",
+            attack_type="Spam Mail (SMTP Abuse - MAIL FROM)",
+            now=now,
+        )
+    elif any(pat in msg_lower for pat in SPAM_550_PATTERNS):
+        record_violation(
+            store=spam_violations,
+            ip_source=ip_source,
+            threshold=spam_threshold,
+            label="550 HARVEST",
+            attack_type="Spam Mail (Directory Harvest Attack)",
+            now=now,
+        )
+
+
+# ==================== FILE WATCHER ====================
+class MailLogHandler(FileSystemEventHandler):
+    def __init__(self) -> None:
+        self.file_positions: Dict[str, int] = {}
+        self.io_lock = threading.Lock()
+
+    def on_modified(self, event) -> None:
+        if not event.is_directory and event.src_path.lower().endswith(".log"):
+            self.read_new_lines(event.src_path)
+
+    def on_created(self, event) -> None:
+        if not event.is_directory and event.src_path.lower().endswith(".log"):
+            with self.io_lock:
+                self.file_positions[event.src_path] = 0
+            self.read_new_lines(event.src_path)
+
+    def read_new_lines(self, file_path: str) -> None:
+        try:
+            with self.io_lock:
+                if not os.path.exists(file_path):
+                    return
+
+                current_size = os.path.getsize(file_path)
+                if file_path not in self.file_positions:
+                    # Bắt đầu đọc từ cuối file hiện tại để tránh quét lại log cũ quá dài
+                    self.file_positions[file_path] = current_size
+                    return
+
+                last_pos = self.file_positions[file_path]
+                if current_size < last_pos:
+                    # File log bị xoay vòng (rotate) hoặc reset
+                    last_pos = 0
+
+                if current_size == last_pos:
+                    return
+
+                with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+                    f.seek(last_pos)
+                    lines = f.readlines()
+                    self.file_positions[file_path] = f.tell()
+
+            for line in lines:
+                cleaned = line.strip()
+                if cleaned:
+                    parse_hmail_log_line(cleaned)
+        except Exception as exc:
+            logger.error("Lỗi khi đọc file log '%s': %s", file_path, exc)
+
+
+def start_host_nids() -> None:
+    if not os.path.isdir(HMAIL_LOG_DIR):
+        logger.error("Thư mục log hMailServer không tồn tại: %s", HMAIL_LOG_DIR)
+        return
+
+    threads = [
+        threading.Thread(target=fetch_thresholds_loop, name="ThresholdSync", daemon=True),
+        threading.Thread(target=flush_traffic_loop, name="TrafficFlush", daemon=True),
+        threading.Thread(target=background_request_worker, name="BackendSender", daemon=True),
+    ]
+    for t in threads:
+        t.start()
+
+    logger.info("Host-based NIDS đang giám sát: %s", HMAIL_LOG_DIR)
+    logger.info("Backend API Base: %s", BACKEND_BASE_URL)
+
+    event_handler = MailLogHandler()
+    observer = PollingObserver(timeout=1.0)
+    observer.schedule(event_handler, path=HMAIL_LOG_DIR, recursive=False)
     observer.start()
-    
+
     try:
-        while True:
+        while not stop_event.is_set():
             time.sleep(1)
     except KeyboardInterrupt:
+        logger.info("Đang dừng Host-based NIDS...")
+    finally:
+        stop_event.set()
         observer.stop()
-        observer.join()
+        observer.join(timeout=3)
+
 
 if __name__ == "__main__":
-    # Yêu cầu chạy Terminal / VS Code bằng quyền Administrator để tương tác Windows Firewall[cite: 1, 2]
     start_host_nids()
