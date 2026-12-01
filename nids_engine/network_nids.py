@@ -12,7 +12,7 @@ from scapy.all import IP, TCP, sniff
 from firewall_manager import block_ip
 
 # ==================== CẤU HÌNH HỆ THỐNG ====================
-API_BASE = os.getenv("NIDS_API_BASE", "http://127.0.0.1:8000").rstrip("/")
+API_BASE = os.getenv("NIDS_API", "http://127.0.0.1:8000").rstrip("/")
 TRAFFIC_API_URL = f"{API_BASE}/api/logs/traffic"
 ALERT_API_URL = f"{API_BASE}/api/alerts/trigger"
 CONFIG_API_URL = f"{API_BASE}/api/config/thresholds"
@@ -69,7 +69,7 @@ def is_auto_block() -> bool:
 
 # ==================== ĐỒNG BỘ BACKEND ====================
 def fetch_thresholds_loop() -> None:
-    """Luồng nền định kỳ lấy cấu hình ngưỡng từ FastAPI."""
+    """Luồng nền định kỳ lấy cấu hình ngưỡng từ FastAPI (trang Cấu hình -> system_config)."""
     session = requests.Session()
     while not stop_event.is_set():
         try:
@@ -82,7 +82,6 @@ def fetch_thresholds_loop() -> None:
                     else body
                 )
                 if isinstance(data, dict):
-                    # Khoá do trang "Cấu hình" của giao diện lưu (bảng system_config)
                     syn_raw = data.get("syn_packets_per_second")
                     auto_raw = data.get("auto_block_enabled")
                     with state_lock:
@@ -98,7 +97,8 @@ def fetch_thresholds_loop() -> None:
 
 
 def background_request_worker() -> None:
-    """Luồng nền gửi bất đồng bộ traffic, alert và blacklist tới Backend."""
+    """Luồng nền gửi bất đồng bộ traffic, alert và blacklist tới Backend — vòng đếm
+    gói tin KHÔNG bao giờ phải chờ mạng/Backend."""
     session = requests.Session()
     while not stop_event.is_set():
         try:
@@ -133,19 +133,12 @@ def enforce_syn_flood_block(ip_src: str, dport: int, syn_count: int) -> None:
         if now - last_block < BLOCK_COOLDOWN_SECONDS:
             logger.info(
                 "[COOLDOWN] IP %s vừa bị xử lý gần đây (%d SYN/s tới port %d), bỏ qua chặn trùng.",
-                ip_src,
-                syn_count,
-                dport,
+                ip_src, syn_count, dport,
             )
             return
         recent_blocked_at[ip_src] = now
 
-    logger.critical(
-        "[SYN FLOOD] IP %s gửi %d gói SYN/s tới cổng %d",
-        ip_src,
-        syn_count,
-        dport,
-    )
+    logger.critical("[SYN FLOOD] IP %s gửi %d gói SYN/s tới cổng %d", ip_src, syn_count, dport)
 
     auto_block = is_auto_block()
     if auto_block:
@@ -158,10 +151,7 @@ def enforce_syn_flood_block(ip_src: str, dport: int, syn_count: int) -> None:
         if firewall_ok:
             logger.info("[FIREWALL] Đã chặn IP %s trên Windows Defender Firewall.", ip_src)
         else:
-            logger.warning(
-                "[FIREWALL] Không thể chặn IP %s (kiểm tra quyền Administrator).",
-                ip_src,
-            )
+            logger.warning("[FIREWALL] Không thể chặn IP %s (kiểm tra quyền Administrator).", ip_src)
     else:
         logger.info("[MONITOR ONLY] Tự động chặn đang TẮT trên giao diện, chỉ ghi cảnh báo cho %s.", ip_src)
 
@@ -174,7 +164,7 @@ def enforce_syn_flood_block(ip_src: str, dport: int, syn_count: int) -> None:
     enqueue_request(ALERT_API_URL, alert_payload)
 
     if auto_block:
-        # Tiền tố [AUTO] -> backend tự gỡ chặn sau block_duration_seconds
+        # Tiền tố [AUTO] -> backend tự gỡ chặn sau block_duration_seconds (xem blocked_ips.expire_auto_blocks)
         blacklist_payload = {
             "ip_address": ip_src,
             "reason": f"[AUTO] SYN Flood tới cổng {dport} ({syn_count} SYN/s)",
@@ -184,7 +174,8 @@ def enforce_syn_flood_block(ip_src: str, dport: int, syn_count: int) -> None:
 
 # ==================== XỬ LÝ GÓI TIN & ĐỊNH KỲ ====================
 def packet_callback(packet) -> None:
-    """Đếm lưu lượng TCP và cờ SYN (0x02) hướng tới các cổng Mail được giám sát."""
+    """Đếm lưu lượng TCP và cờ SYN (0x02) hướng tới các cổng Mail được giám sát.
+    Chỉ lock + tăng Counter — không có bất kỳ I/O mạng nào ở đây."""
     if not (packet.haslayer(IP) and packet.haslayer(TCP)):
         return
 
@@ -206,7 +197,8 @@ def packet_callback(packet) -> None:
 
 
 def reset_counter_periodic() -> None:
-    """Định kỳ mỗi giây: đẩy lưu lượng lên Backend và kiểm tra ngưỡng SYN Flood."""
+    """Định kỳ mỗi giây: lấy snapshot + reset Counter, enqueue traffic lên Backend,
+    và kiểm tra ngưỡng SYN Flood (đọc ngưỡng mới nhất từ cấu hình giao diện)."""
     while not stop_event.is_set():
         stop_event.wait(COUNTER_TICK_SECONDS)
         if stop_event.is_set():
@@ -225,7 +217,7 @@ def reset_counter_periodic() -> None:
                 "ip_source": ip,
                 "protocol": "TCP",
                 "packet_count": count,
-                "port_target": port,
+                "port_target": port,  # port thực tế, không hardcode
             }
             enqueue_request(TRAFFIC_API_URL, traffic_payload)
 
