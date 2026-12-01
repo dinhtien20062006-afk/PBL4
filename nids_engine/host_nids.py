@@ -14,7 +14,7 @@ from watchdog.observers.polling import PollingObserver
 from firewall_manager import block_ip
 
 # ==================== CẤU HÌNH HỆ THỐNG ====================
-BACKEND_BASE_URL = os.getenv("NIDS_API_BASE", "http://127.0.0.1:8000").rstrip("/")
+BACKEND_BASE_URL = os.getenv("NIDS_API", "http://127.0.0.1:8000").rstrip("/")
 BACKEND_ALERT_URL = f"{BACKEND_BASE_URL}/api/alerts/trigger"
 BACKEND_CONFIG_URL = f"{BACKEND_BASE_URL}/api/config/thresholds"
 BACKEND_BLOCK_URL = f"{BACKEND_BASE_URL}/api/blocked-ips"
@@ -25,7 +25,8 @@ HMAIL_LOG_DIR = os.getenv("HMAIL_LOG_DIR", r"C:\Program Files (x86)\hMailServer\
 DEFAULT_AUTH_THRESHOLD = int(os.getenv("DEFAULT_AUTH_THRESHOLD", "25"))
 DEFAULT_SPAM_THRESHOLD = int(os.getenv("DEFAULT_SPAM_THRESHOLD", "25"))
 
-# Network-NIDS đã đếm lưu lượng cổng 25/110 -> mặc định tắt ở đây để biểu đồ không bị đếm đôi.
+# Network-NIDS (Scapy) đã đếm lưu lượng cổng 25/110 -> mặc định TẮT ở đây để biểu đồ
+# không bị đếm đôi. Chỉ bật khi chạy host_nids.py ĐỘC LẬP (không có network_nids.py).
 HOST_TRAFFIC_ENABLED = os.getenv("HOST_TRAFFIC_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
 
 WINDOW_SECONDS = 60
@@ -97,7 +98,7 @@ def enqueue_request(url: str, payload: dict) -> None:
 
 # ==================== ĐỒNG BỘ BACKEND ====================
 def fetch_thresholds_loop() -> None:
-    """Luồng nền định kỳ lấy cấu hình ngưỡng từ FastAPI."""
+    """Luồng nền định kỳ lấy cấu hình ngưỡng từ FastAPI (trang Cấu hình -> system_config)."""
     session = requests.Session()
     while not stop_event.is_set():
         try:
@@ -106,7 +107,6 @@ def fetch_thresholds_loop() -> None:
                 body = resp.json()
                 data = body.get("data") if isinstance(body, dict) and isinstance(body.get("data"), dict) else body
                 if isinstance(data, dict):
-                    # Khoá do trang "Cấu hình" của giao diện lưu (bảng system_config)
                     auth_raw = data.get("brute_force_attempts")
                     spam_raw = data.get("spam_per_minute")
                     auto_raw = data.get("auto_block_enabled")
@@ -126,7 +126,7 @@ def fetch_thresholds_loop() -> None:
 
 
 def flush_traffic_loop() -> None:
-    """Luồng nền gom lưu lượng theo chu kỳ và đẩy tới POST /api/logs/traffic."""
+    """Luồng nền gom lưu lượng theo chu kỳ và đẩy tới POST /api/logs/traffic (nếu bật)."""
     while not stop_event.is_set():
         stop_event.wait(TRAFFIC_FLUSH_INTERVAL)
         with state_lock:
@@ -145,7 +145,8 @@ def flush_traffic_loop() -> None:
 
 
 def background_request_worker() -> None:
-    """Luồng nền gửi bất đồng bộ alert, blacklist và traffic log tới Backend."""
+    """Luồng nền gửi bất đồng bộ alert, blacklist và traffic log tới Backend
+    (đọc log file KHÔNG bao giờ phải chờ mạng/Backend)."""
     session = requests.Session()
     while not stop_event.is_set():
         try:
@@ -160,9 +161,7 @@ def background_request_worker() -> None:
             else:
                 logger.warning(
                     "[API REJECT] %s (HTTP %s): %s",
-                    url,
-                    resp.status_code,
-                    resp.text.strip(),
+                    url, resp.status_code, resp.text.strip(),
                 )
         except requests.RequestException as exc:
             logger.warning("[API ERROR] Không thể gửi tới %s: %s", url, exc)
@@ -237,14 +236,7 @@ def record_violation(
         store[ip_source] = cleaned
         count = len(cleaned)
 
-        logger.warning(
-            "[%s] IP %s: %d/%ds (Ngưỡng: %d)",
-            label,
-            ip_source,
-            count,
-            WINDOW_SECONDS,
-            threshold,
-        )
+        logger.warning("[%s] IP %s: %d/%ds (Ngưỡng: %d)", label, ip_source, count, WINDOW_SECONDS, threshold)
 
         if count > threshold:
             store[ip_source].clear()
@@ -279,30 +271,18 @@ def parse_hmail_log_line(line_clean: str) -> None:
 
     if any(pat in msg_lower for pat in AUTH_ERROR_PATTERNS):
         record_violation(
-            store=auth_violations,
-            ip_source=ip_source,
-            threshold=auth_threshold,
-            label="AUTH FAIL",
-            attack_type="Brute-force Mật khẩu",
-            now=now,
+            store=auth_violations, ip_source=ip_source, threshold=auth_threshold,
+            label="AUTH FAIL", attack_type="Brute-force Mật khẩu", now=now,
         )
     elif "mail from" in msg_lower:
         record_violation(
-            store=mail_from_violations,
-            ip_source=ip_source,
-            threshold=spam_threshold,
-            label="MAIL FROM",
-            attack_type="Spam Mail (SMTP Abuse - MAIL FROM)",
-            now=now,
+            store=mail_from_violations, ip_source=ip_source, threshold=spam_threshold,
+            label="MAIL FROM", attack_type="Spam Mail (SMTP Abuse - MAIL FROM)", now=now,
         )
     elif any(pat in msg_lower for pat in SPAM_550_PATTERNS):
         record_violation(
-            store=spam_violations,
-            ip_source=ip_source,
-            threshold=spam_threshold,
-            label="550 HARVEST",
-            attack_type="Spam Mail (Directory Harvest Attack)",
-            now=now,
+            store=spam_violations, ip_source=ip_source, threshold=spam_threshold,
+            label="550 HARVEST", attack_type="Spam Mail (Directory Harvest Attack)", now=now,
         )
 
 
