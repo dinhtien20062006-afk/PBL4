@@ -189,3 +189,50 @@ button { font-family: inherit; }
     transition-duration: 0.01ms !important;
   }
 }
+
+/* ================= Lớp tinh chỉnh giao diện (polish) ================= */
+:root {
+  --ring: 0 0 0 3px rgba(56, 189, 248, 0.18);
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+/* Panel: viền sáng phía trên + nâng nhẹ khi rê chuột */
+.panel, .stat-card {
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.025), transparent 38%);
+  transition: border-color 0.2s var(--ease), transform 0.2s var(--ease), box-shadow 0.2s var(--ease);
+}
+.stat-card:hover { border-color: #34476f; transform: translateY(-2px); }
+
+/* Nút: phản hồi bấm + nút chính có bóng sáng */
+.btn { transition: border-color 0.15s, color 0.15s, background 0.15s, transform 0.12s var(--ease), box-shadow 0.15s; }
+.btn:active:not(:disabled) { transform: scale(0.97); }
+.btn-primary { box-shadow: 0 6px 18px -8px rgba(56, 189, 248, 0.85); font-weight: 700; }
+.btn-primary:hover:not(:disabled) { box-shadow: 0 8px 22px -8px rgba(56, 189, 248, 1); }
+
+/* Ô nhập chung: viền focus đồng nhất */
+input[type='text'], input[type='search'], input[type='number'], select, textarea {
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+input[type='text']:focus, input[type='search']:focus, select:focus, textarea:focus {
+  outline: none; border-color: var(--info); box-shadow: var(--ring);
+}
+
+/* Chuyển trang mượt (chỉ opacity/transform) */
+.app-content > * { animation: page-in 0.32s var(--ease) both; }
+@keyframes page-in { from { opacity: 0; transform: translateY(8px); } }
+
+/* Bảng: dòng sáng nhẹ khi rê chuột, tiêu đề cột nhỏ gọn */
+table { border-collapse: collapse; }
+tbody tr { transition: background 0.12s; }
+tbody tr:hover { background: rgba(56, 189, 248, 0.045); }
+th { font-weight: 600; letter-spacing: 0.04em; }
+
+/* Toast hợp tông */
+.Toastify__toast { box-shadow: 0 14px 34px -14px rgba(0, 0, 0, 0.85); }
+.Toastify__toast--success { border-left: 3px solid var(--ok); }
+.Toastify__toast--success .Toastify__toast-icon svg { fill: var(--ok); }
+.Toastify__progress-bar--success { background: var(--ok); }
+
+@media (prefers-reduced-motion: reduce) {
+  .app-content > * { animation: none; }
+}

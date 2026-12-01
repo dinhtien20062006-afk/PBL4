@@ -1,4 +1,5 @@
 import threading
+import time
 from network_nids import start_network_sniff
 from host_nids import start_host_nids
 
@@ -15,6 +16,6 @@ if __name__ == "__main__":
     # Giữ luồng chính luôn sống
     try:
         while True:
-            pass
+            time.sleep(1)
     except KeyboardInterrupt:
         print("\n[-] Đang tắt hệ thống giám sát NIDS.")

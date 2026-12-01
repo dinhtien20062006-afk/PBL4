@@ -30,7 +30,11 @@
 .ip-table tbody tr:last-child td { border-bottom: none; }
 .ip-table tbody tr:hover { background: var(--panel-alt); }
 
-.num-cell { text-align: right; }
+.ip-table th.num-cell,
+.ip-table td.num-cell { text-align: right; }
+/* Thêm khoảng đệm bên phải để số không dính sát cột "Hoạt động cuối" */
+.ip-table th.num-cell,
+.ip-table td.num-cell { padding-right: 36px; }
 .action-cell { text-align: right; }
 
 .ip-cell { font-family: var(--mono); color: var(--text-h); }

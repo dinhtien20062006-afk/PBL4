@@ -31,7 +31,11 @@ DEFAULT_THRESHOLDS = {
     "brute_force_attempts": 5,
     "syn_packets_per_second": 50,
     "block_duration_seconds": 900,
+    "auto_block_enabled": 1,  # 1 = engine tự chặn khi vượt ngưỡng, 0 = chỉ cảnh báo
 }
+
+# Tiền tố lý do của IP do engine tự chặn -> chỉ những IP này mới tự hết hạn theo block_duration_seconds.
+AUTO_BLOCK_PREFIX = "[AUTO]"
 
 # Tham số mặc định cho Attack Lab (trang /attack-lab, nút Bắt đầu gọi API thay vì chạy file tay).
 # Có thể đổi trong backend/.env mà không cần sửa code.

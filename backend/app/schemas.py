@@ -63,7 +63,8 @@ class AttackStartRequest(BaseModel):
 
 
 class ThresholdsUpdate(BaseModel):
-    spam_per_minute: Optional[int] = Field(default=None, ge=1)
-    brute_force_attempts: Optional[int] = Field(default=None, ge=1)
-    syn_packets_per_second: Optional[int] = Field(default=None, ge=1)
-    block_duration_seconds: Optional[int] = Field(default=None, ge=1)
+    spam_per_minute: Optional[int] = Field(default=None, ge=1, le=100000)
+    brute_force_attempts: Optional[int] = Field(default=None, ge=1, le=100000)
+    syn_packets_per_second: Optional[int] = Field(default=None, ge=1, le=1000000)
+    block_duration_seconds: Optional[int] = Field(default=None, ge=1, le=31536000)
+    auto_block_enabled: Optional[int] = Field(default=None, ge=0, le=1)

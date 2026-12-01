@@ -1,125 +1,269 @@
-from scapy.all import sniff, TCP, IP
-from collections import Counter
+import logging
+import os
+import queue
 import threading
 import time
-import requests
+from collections import Counter
+from typing import Dict, List, Set, Tuple
 
-# Import module tường lửa Zero-Trust đã viết ở Tuần 2 (Tiên)
+import requests
+from scapy.all import IP, TCP, sniff
+
 from firewall_manager import block_ip
 
 # ==================== CẤU HÌNH HỆ THỐNG ====================
-# Địa chỉ URL Endpoint API tiếp nhận lưu lượng và cảnh báo của Giàu
-# (Cần thay thế '192.168.1.20' bằng IP thực tế trong mạng LAN của máy Giàu)
-import os
-API_BASE = os.getenv("NIDS_API_BASE", "http://127.0.0.1:8000").rstrip("/")  # đặt NIDS_API_BASE=http://<ip-backend>:8000 nếu backend ở máy khác
+API_BASE = os.getenv("NIDS_API_BASE", "http://127.0.0.1:8000").rstrip("/")
 TRAFFIC_API_URL = f"{API_BASE}/api/logs/traffic"
 ALERT_API_URL = f"{API_BASE}/api/alerts/trigger"
+CONFIG_API_URL = f"{API_BASE}/api/config/thresholds"
+BLACKLIST_API_URL = f"{API_BASE}/api/blocked-ips"
 
-# Cấu hình ngưỡng phát hiện SYN Flood (Ví dụ: > 50 gói SYN trong 1 giây từ một IP)
-SYN_THRESHOLD = 50
+DEFAULT_SYN_THRESHOLD = int(os.getenv("DEFAULT_SYN_THRESHOLD", "50"))
+MONITOR_PORTS: Tuple[int, ...] = tuple(
+    int(p.strip())
+    for p in os.getenv("NIDS_MONITOR_PORTS", "25,110").split(",")
+    if p.strip().isdigit()
+) or (25, 110)
 
-# Bộ đếm lưu lượng và bộ đếm SYN riêng biệt
-traffic_counter = Counter()
-syn_counter = Counter()
+IGNORED_IPS: Set[str] = {"127.0.0.1", "::1"}
+CONFIG_SYNC_INTERVAL = 10
+COUNTER_TICK_SECONDS = 1
+BLOCK_COOLDOWN_SECONDS = int(os.getenv("BLOCK_COOLDOWN_SECONDS", "30"))
+REQUEST_TIMEOUT = 3
 
-# Khóa luồng (Thread Lock) đảm bảo an toàn dữ liệu khi cập nhật/xóa Counter song song
-counter_lock = threading.Lock()
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%H:%M:%S",
+)
+logger = logging.getLogger("network_nids")
 
-def packet_callback(packet):
-    """Hàm callback xử lý cho mỗi gói tin bắt được"""
-    if packet.haslayer(TCP) and packet.haslayer(IP):
-        ip_src = packet[IP].src
-        dport = packet[TCP].dport
-        tcp_flags = int(packet[TCP].flags)
-        
-        # Chỉ xử lý các gói tin hướng tới cổng dịch vụ Mail (25 hoặc 110)
-        if dport in [25, 110]:
-            with counter_lock:
-                # --- PHẦN 1: Thống kê lưu lượng chung (Tổng gói tin qua cổng 25, 110) ---
-                traffic_counter[ip_src] += 1
-                
-                # --- PHẦN 2: Tần suất gói tin chứa cờ SYN (Thuật toán SYN Flood) ---
-                # Cờ SYN có giá trị bitwise là 2 (0x02)
-                if tcp_flags & 0x02:
-                    syn_counter[ip_src] += 1
+# ==================== TRẠNG THÁI DÙNG CHUNG ====================
+state_lock = threading.Lock()
+current_config = {
+    "syn_threshold": DEFAULT_SYN_THRESHOLD,
+    "auto_block": True,  # đồng bộ từ giao diện (auto_block_enabled)
+}
 
-def reset_counter_periodic():
-    """Hàm chạy ngầm định kỳ mỗi 1 giây: Gửi lưu lượng, kiểm tra ngưỡng SYN Flood và tự động khóa Firewall"""
-    while True:
-        time.sleep(1)
-        
-        # Lấy snapshot dữ liệu an toàn bằng Lock sau đó reset bộ đếm ngay lập tức
-        with counter_lock:
-            current_traffic = traffic_counter.copy()
-            current_syn = syn_counter.copy()
+traffic_counter: Counter = Counter()
+syn_counter: Counter = Counter()
+recent_blocked_at: Dict[str, float] = {}
+
+request_queue: queue.Queue = queue.Queue()
+stop_event = threading.Event()
+
+
+def enqueue_request(url: str, payload: dict) -> None:
+    request_queue.put((url, payload))
+
+
+def get_syn_threshold() -> int:
+    with state_lock:
+        return current_config["syn_threshold"]
+
+
+def is_auto_block() -> bool:
+    with state_lock:
+        return current_config["auto_block"]
+
+
+# ==================== ĐỒNG BỘ BACKEND ====================
+def fetch_thresholds_loop() -> None:
+    """Luồng nền định kỳ lấy cấu hình ngưỡng từ FastAPI."""
+    session = requests.Session()
+    while not stop_event.is_set():
+        try:
+            resp = session.get(CONFIG_API_URL, timeout=REQUEST_TIMEOUT)
+            if resp.ok:
+                body = resp.json()
+                data = (
+                    body.get("data")
+                    if isinstance(body, dict) and isinstance(body.get("data"), dict)
+                    else body
+                )
+                if isinstance(data, dict):
+                    # Khoá do trang "Cấu hình" của giao diện lưu (bảng system_config)
+                    syn_raw = data.get("syn_packets_per_second")
+                    auto_raw = data.get("auto_block_enabled")
+                    with state_lock:
+                        if syn_raw is not None:
+                            current_config["syn_threshold"] = max(1, int(syn_raw))
+                        if auto_raw is not None:
+                            current_config["auto_block"] = bool(int(auto_raw))
+        except Exception as exc:
+            logger.debug("Chưa đồng bộ được cấu hình ngưỡng từ Backend: %s", exc)
+
+        stop_event.wait(CONFIG_SYNC_INTERVAL)
+    session.close()
+
+
+def background_request_worker() -> None:
+    """Luồng nền gửi bất đồng bộ traffic, alert và blacklist tới Backend."""
+    session = requests.Session()
+    while not stop_event.is_set():
+        try:
+            url, payload = request_queue.get(timeout=0.5)
+        except queue.Empty:
+            continue
+
+        try:
+            resp = session.post(url, json=payload, timeout=REQUEST_TIMEOUT)
+            if resp.ok:
+                logger.info("[API SYNC] %s -> %s", url, payload)
+            else:
+                logger.warning(
+                    "[API REJECT] %s (HTTP %s): %s",
+                    url,
+                    resp.status_code,
+                    resp.text.strip(),
+                )
+        except requests.RequestException as exc:
+            logger.warning("[API ERROR] Không thể gửi tới %s: %s", url, exc)
+        finally:
+            request_queue.task_done()
+    session.close()
+
+
+# ==================== ZERO-TRUST ENFORCER ====================
+def enforce_syn_flood_block(ip_src: str, dport: int, syn_count: int) -> None:
+    """Chặn IP ngay trên Windows Firewall và đồng bộ alert + blacklist sang Backend."""
+    now = time.time()
+    with state_lock:
+        last_block = recent_blocked_at.get(ip_src, 0.0)
+        if now - last_block < BLOCK_COOLDOWN_SECONDS:
+            logger.info(
+                "[COOLDOWN] IP %s vừa bị xử lý gần đây (%d SYN/s tới port %d), bỏ qua chặn trùng.",
+                ip_src,
+                syn_count,
+                dport,
+            )
+            return
+        recent_blocked_at[ip_src] = now
+
+    logger.critical(
+        "[SYN FLOOD] IP %s gửi %d gói SYN/s tới cổng %d",
+        ip_src,
+        syn_count,
+        dport,
+    )
+
+    auto_block = is_auto_block()
+    if auto_block:
+        firewall_ok = False
+        try:
+            firewall_ok = bool(block_ip(ip_src))
+        except Exception as exc:
+            logger.error("[FIREWALL ERROR] Lỗi khi gọi block_ip(%s): %s", ip_src, exc)
+
+        if firewall_ok:
+            logger.info("[FIREWALL] Đã chặn IP %s trên Windows Defender Firewall.", ip_src)
+        else:
+            logger.warning(
+                "[FIREWALL] Không thể chặn IP %s (kiểm tra quyền Administrator).",
+                ip_src,
+            )
+    else:
+        logger.info("[MONITOR ONLY] Tự động chặn đang TẮT trên giao diện, chỉ ghi cảnh báo cho %s.", ip_src)
+
+    alert_payload = {
+        "ip_source": ip_src,
+        "attack_type": "SYN Flood",
+        "severity": "high",
+        "threshold_value": syn_count,
+    }
+    enqueue_request(ALERT_API_URL, alert_payload)
+
+    if auto_block:
+        # Tiền tố [AUTO] -> backend tự gỡ chặn sau block_duration_seconds
+        blacklist_payload = {
+            "ip_address": ip_src,
+            "reason": f"[AUTO] SYN Flood tới cổng {dport} ({syn_count} SYN/s)",
+        }
+        enqueue_request(BLACKLIST_API_URL, blacklist_payload)
+
+
+# ==================== XỬ LÝ GÓI TIN & ĐỊNH KỲ ====================
+def packet_callback(packet) -> None:
+    """Đếm lưu lượng TCP và cờ SYN (0x02) hướng tới các cổng Mail được giám sát."""
+    if not (packet.haslayer(IP) and packet.haslayer(TCP)):
+        return
+
+    ip_src = packet[IP].src
+    if ip_src in IGNORED_IPS:
+        return
+
+    dport = int(packet[TCP].dport)
+    if dport not in MONITOR_PORTS:
+        return
+
+    tcp_flags = int(packet[TCP].flags)
+    is_syn = bool(tcp_flags & 0x02)
+
+    with state_lock:
+        traffic_counter[(ip_src, dport)] += 1
+        if is_syn:
+            syn_counter[(ip_src, dport)] += 1
+
+
+def reset_counter_periodic() -> None:
+    """Định kỳ mỗi giây: đẩy lưu lượng lên Backend và kiểm tra ngưỡng SYN Flood."""
+    while not stop_event.is_set():
+        stop_event.wait(COUNTER_TICK_SECONDS)
+        if stop_event.is_set():
+            break
+
+        syn_threshold = get_syn_threshold()
+
+        with state_lock:
+            current_traffic: List[Tuple[Tuple[str, int], int]] = list(traffic_counter.items())
+            current_syn: List[Tuple[Tuple[str, int], int]] = list(syn_counter.items())
             traffic_counter.clear()
             syn_counter.clear()
-        
-        # 1. Đẩy lưu lượng tổng quát (Traffic) sang Backend của Giàu
-        if current_traffic:
-            for ip, count in current_traffic.items():
-                payload = {
-                    "ip_source": ip,
-                    "protocol": "TCP",
-                    "packet_count": count,
-                    "port_target": 25  # Hoặc trích xuất linh hoạt port nếu cần
-                }
-                try:
-                    response = requests.post(TRAFFIC_API_URL, json=payload, timeout=0.5)
-                    if not response.ok:
-                        print(
-                            f"[-] Backend từ chối traffic log "
-                            f"({response.status_code}): {response.text}"
-                        )
-                except requests.RequestException as e:
-                    print(f"[-] Lỗi gửi traffic log lên Backend: {e}")
-        
-        # 2. Xử lý thuật toán phát hiện SYN Flood (Threshold Check & Zero-Trust Enforcement)
-        if current_syn:
-            for ip, syn_count in current_syn.items():
-                if syn_count > SYN_THRESHOLD:
-                    print(f"\n[!] CẢNH BÁO SYN FLOOD: Phát hiện IP {ip} gửi {syn_count} gói SYN/s (Vượt ngưỡng {SYN_THRESHOLD})!")
-                    
-                    # --- BƯỚC TỰ ĐỘNG HÓA TƯỜNG LỬA (ZERO-TRUST) ---
-                    print(f"[🛡️ ZERO-TRUST ENFORCER] Đang tự động kích hoạt tường lửa cô lập IP {ip} tại Windows Firewall...")
-                    firewall_success = block_ip(ip)
-                    if firewall_success:
-                        print(f"[+ SUCCESS] IP {ip} đã bị chặn vĩnh viễn/tạm thời tại Windows Defender Firewall (NIDS_Blacklist_Rule).")
-                    else:
-                        print(f"[-] Cảnh báo: Không thể khóa IP {ip} trên Windows Firewall (Hãy kiểm tra quyền Administrator).")
-                    
-                    # --- ĐẨY CẢNH BÁO SANG BACKEND ---
-                    alert_payload = {
-                        "ip_source": ip,
-                        "attack_type": "SYN Flood",
-                        "severity": "high",
-                        "threshold_value": syn_count
-                    }
-                    try:
-                        response = requests.post(ALERT_API_URL, json=alert_payload, timeout=0.5)
-                        if response.ok:
-                            print(f"[+] Đã gửi cảnh báo SYN Flood của IP {ip} lên Backend thành công.")
-                        else:
-                            print(
-                                f"[-] Backend từ chối cảnh báo "
-                                f"({response.status_code}): {response.text}"
-                            )
-                    except requests.RequestException as e:
-                        print(f"[-] Lỗi kết nối API cảnh báo: {e}")
 
-def start_network_sniff():
-    """Khởi chạy luồng bắt gói tin mạng NIDS"""
-    print("[*] Module Network-based NIDS đang lắng nghe trên cổng 25 & 110 (hMailServer)...")
-    print("[*] Cơ chế tự động hóa Firewall Enforcer đã được kích hoạt cho SYN Flood.")
-    
-    # Khởi chạy luồng định kỳ giải phóng và gửi dữ liệu độc lập (daemon thread)
-    t = threading.Thread(target=reset_counter_periodic, daemon=True)
-    t.start()
-    
-    # Hàm sniff của Scapy (store=0 giúp giải phóng RAM khi bắt lượng packet lớn)
-    # Lọc BPF tối ưu ngay từ tầng driver[cite: 1]
-    sniff(filter="tcp dst port 25 or tcp dst port 110", prn=packet_callback, store=0)
+        for (ip, port), count in current_traffic:
+            traffic_payload = {
+                "ip_source": ip,
+                "protocol": "TCP",
+                "packet_count": count,
+                "port_target": port,
+            }
+            enqueue_request(TRAFFIC_API_URL, traffic_payload)
+
+        for (ip, port), syn_count in current_syn:
+            if syn_count > syn_threshold:
+                enforce_syn_flood_block(ip, port, syn_count)
+
+
+def build_bpf_filter(ports: Tuple[int, ...]) -> str:
+    return " or ".join(f"tcp dst port {port}" for port in ports)
+
+
+def start_network_sniff() -> None:
+    """Khởi chạy các luồng nền và bắt gói tin mạng thời gian thực bằng Scapy."""
+    bpf_filter = build_bpf_filter(MONITOR_PORTS)
+    logger.info("Network-based NIDS đang lắng nghe cổng %s (BPF: %s)", MONITOR_PORTS, bpf_filter)
+    logger.info("Backend API Base: %s", API_BASE)
+
+    threads = [
+        threading.Thread(target=fetch_thresholds_loop, name="ThresholdSync", daemon=True),
+        threading.Thread(target=background_request_worker, name="BackendSender", daemon=True),
+        threading.Thread(target=reset_counter_periodic, name="CounterTicker", daemon=True),
+    ]
+    for t in threads:
+        t.start()
+
+    try:
+        sniff(
+            filter=bpf_filter,
+            prn=packet_callback,
+            store=0,
+            stop_filter=lambda _pkt: stop_event.is_set(),
+        )
+    except KeyboardInterrupt:
+        logger.info("Đang dừng Network-based NIDS...")
+    finally:
+        stop_event.set()
+
 
 if __name__ == "__main__":
-    # Test độc lập module mạng (Yêu cầu chạy Terminal / VS Code bằng quyền Administrator)[cite: 1]
     start_network_sniff()

@@ -84,3 +84,21 @@ Dashboard làm mới mỗi 5 giây **và** nhận đẩy realtime qua WebSocket 
 - CORS đọc từ `.env`, tự cho phép máy trong mạng LAN; bật nén GZip.
 - **Engine** đọc địa chỉ backend từ biến môi trường `NIDS_API_BASE` (trước đây hardcode URL có khoảng trắng `http:// 192…` nên không gửi được).
 - Frontend: header mobile không còn chồng chéo (ô lọc xuống hàng riêng); trang phụ lazy-load, tách chunk biểu đồ (bundle chính 753 kB → 323 kB).
+
+
+## Đợt cập nhật: ngưỡng chặn cấu hình trực tiếp từ giao diện + thuật toán engine của Tiên
+- **Trang Cấu hình** (`/config`) làm lại: công tắc *Tự động chặn* (bật = chặn Firewall, tắt = chỉ cảnh báo), 3 mức nhanh (Nới lỏng / Cân bằng / Nghiêm ngặt), ô nhập có nút ±, thanh trượt, thời gian chặn nhanh (5 phút → 24 giờ), thanh *Lưu / Hoàn tác* chỉ hiện khi có thay đổi.
+- **Engine đọc ngưỡng từ giao diện**: `network_nids.py` và `host_nids.py` (thuật toán của Tiên) gọi `GET /api/config/thresholds` mỗi 10 giây → sửa ngưỡng trên web, engine áp dụng không cần khởi động lại.
+
+| Khoá lưu ở `system_config` | Engine dùng cho |
+|---|---|
+| `syn_packets_per_second` | SYN Flood (network_nids) |
+| `brute_force_attempts` | Đăng nhập sai / 60 giây (host_nids) |
+| `spam_per_minute` | `MAIL FROM` hoặc lỗi 550 / 60 giây (host_nids) |
+| `block_duration_seconds` | Thời gian tự gỡ chặn (backend) |
+| `auto_block_enabled` | 1 = chặn Firewall, 0 = chỉ cảnh báo |
+
+- **Tự gỡ chặn**: backend quét mỗi 10 giây, gỡ IP có lý do bắt đầu bằng `[AUTO]` khi quá `block_duration_seconds`. IP chặn thủ công giữ vĩnh viễn.
+- **Thuật toán lấy từ Tiên**: cooldown chống chặn trùng (`BLOCK_COOLDOWN_SECONDS`), đếm theo cặp (IP, cổng), cổng giám sát cấu hình bằng `NIDS_MONITOR_PORTS`, hàng đợi gửi bất đồng bộ qua `requests.Session`, phát hiện `MAIL FROM`, sliding window 60 giây.
+- Engine của Tiên gọi `/api/blacklist` (backend không có) → đã đổi sang `/api/blocked-ips`. `host_nids` mặc định không đẩy lưu lượng (`HOST_TRAFFIC_ENABLED=false`) để biểu đồ không đếm đôi với `network_nids`.
+- Engine cần thêm `watchdog` (`pip install watchdog`).

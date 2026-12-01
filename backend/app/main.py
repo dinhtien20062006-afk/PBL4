@@ -34,11 +34,22 @@ async def traffic_ticker():
             logger.warning("traffic_tick lỗi: %s", exc)
 
 
+async def block_expiry_loop():
+    """Mỗi 10 giây gỡ các IP tự chặn đã hết thời gian chặn."""
+    while True:
+        await asyncio.sleep(10)
+        try:
+            await blocked_ips.expire_auto_blocks()
+        except Exception as exc:
+            logger.warning("Dọn IP hết hạn lỗi: %s", exc)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    task = asyncio.create_task(traffic_ticker())
+    tasks = [asyncio.create_task(traffic_ticker()), asyncio.create_task(block_expiry_loop())]
     yield
-    task.cancel()
+    for t in tasks:
+        t.cancel()
 
 
 app = FastAPI(

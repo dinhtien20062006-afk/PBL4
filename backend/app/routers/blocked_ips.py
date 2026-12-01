@@ -1,15 +1,15 @@
 import asyncio
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app import firewall
-from app.config import FIREWALL_ENABLED
+from app.config import AUTO_BLOCK_PREFIX, DEFAULT_THRESHOLDS, FIREWALL_ENABLED
 from app.database import SessionLocal, get_db
-from app.models import BlacklistIP
+from app.models import BlacklistIP, SystemConfig
 from app.schemas import BlockRequest, IpRequest
 from app.serializers import blocked_to_dict
 from app.ws_manager import manager
@@ -124,3 +124,38 @@ async def unblock_ip(req: IpRequest, db: Session = Depends(get_db)):
 @compat_router.post("/api/unblock", include_in_schema=False)
 async def unblock_ip_compat(req: IpRequest, db: Session = Depends(get_db)):
     return await _unblock(req, db)
+
+
+async def expire_auto_blocks() -> int:
+    """Gỡ chặn các IP do engine tự chặn đã quá `block_duration_seconds` (cấu hình trên giao diện).
+
+    IP chặn thủ công (không có tiền tố [AUTO]) được giữ vĩnh viễn cho tới khi người dùng gỡ.
+    """
+    def _collect() -> list[str]:
+        with SessionLocal() as db:
+            cfg = db.get(SystemConfig, "block_duration_seconds")
+            duration = cfg.config_value if cfg else DEFAULT_THRESHOLDS["block_duration_seconds"]
+            cutoff = datetime.now() - timedelta(seconds=duration)
+            rows = (
+                db.query(BlacklistIP)
+                .filter(
+                    BlacklistIP.status_active.is_(True),
+                    BlacklistIP.reason_blocked.like(f"{AUTO_BLOCK_PREFIX}%"),
+                    BlacklistIP.created_at <= cutoff,
+                )
+                .all()
+            )
+            ips = []
+            for row in rows:
+                row.status_active = False
+                row.unblocked_at = datetime.now()
+                ips.append(row.ip_address)
+            db.commit()
+            return ips
+
+    ips = await asyncio.to_thread(_collect)
+    for ip in ips:
+        await _fw(firewall.unblock_ip, ip)
+        await manager.broadcast({"type": "ip_unblocked", "data": {"ip_address": ip}})
+        logger.info("Hết thời gian chặn, đã gỡ IP %s", ip)
+    return len(ips)
