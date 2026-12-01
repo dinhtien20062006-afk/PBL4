@@ -1,135 +1,90 @@
+"""Chặn/bỏ chặn IP bằng Windows Firewall qua `netsh advfirewall` (nhanh, không phụ thuộc ngôn ngữ).
+
+Trước đây dùng PowerShell (Get-NetFirewallRule...) rất chậm và hay treo -> bỏ chặn bị timeout rồi
+CSDL bị hoàn tác về "Đã chặn". Giờ mỗi thao tác chỉ gọi netsh vài trăm ms và lấy danh sách IP cần chặn
+trực tiếp từ CSDL (nguồn sự thật) nên không phải đọc rule hiện tại.
+"""
 import ipaddress
-import json
 import logging
+import os
 import subprocess
 import threading
 
 RULE_NAME = "NIDS_Blacklist_Rule"
+NETSH_TIMEOUT = int(os.getenv("FIREWALL_TIMEOUT", "30"))
 logger = logging.getLogger(__name__)
+
+_lock = threading.Lock()  # các lệnh sửa rule chạy lần lượt
 
 
 class FirewallError(RuntimeError):
     pass
 
 
-class FirewallRuleNotFound(FirewallError):
-    pass
-
-
-def _run_powershell(script: str) -> str:
+def _netsh(*args: str, check: bool = True) -> subprocess.CompletedProcess:
+    cmd = ["netsh", "advfirewall", "firewall", *args]
     try:
         result = subprocess.run(
-            [
-                "powershell.exe",
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                f"$ErrorActionPreference = 'Stop'; {script}",
-            ],
+            cmd,
             capture_output=True,
             text=True,
-            check=True,
             encoding="utf-8",
             errors="replace",
-            timeout=15,
+            timeout=NETSH_TIMEOUT,
+            stdin=subprocess.DEVNULL,  # tránh tiến trình con chờ stdin của uvicorn
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-    except subprocess.CalledProcessError as exc:
-        detail = (exc.stderr or exc.stdout or "").strip()
-        raise FirewallError(
-            detail or f"PowerShell exited with status {exc.returncode}."
-        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise FirewallError(f"netsh quá {NETSH_TIMEOUT}s chưa xong (timeout).") from exc
     except (OSError, subprocess.SubprocessError) as exc:
-        raise FirewallError(f"Windows Firewall command failed: {exc}") from exc
-    return result.stdout.strip()
+        raise FirewallError(f"Không chạy được netsh: {exc}") from exc
+    if check and result.returncode != 0:
+        detail = (result.stdout or result.stderr or "").strip()
+        raise FirewallError(f"netsh lỗi (mã {result.returncode}): {detail}")
+    return result
 
 
-def get_current_blocked_ips() -> list[str]:
-    script = (
-        f"$rule = Get-NetFirewallRule -DisplayName '{RULE_NAME}' "
-        "-ErrorAction SilentlyContinue; "
-        "if ($null -eq $rule) { "
-        "ConvertTo-Json -InputObject @{ exists = $false; addresses = @() } -Compress "
-        "} else { "
-        "$addresses = @($rule | Get-NetFirewallAddressFilter -ErrorAction Stop "
-        "| Select-Object -ExpandProperty RemoteAddress); "
-        "ConvertTo-Json -InputObject @{ exists = $true; addresses = $addresses } -Compress "
-        "}"
-    )
-    output = _run_powershell(script)
-    if not output:
-        raise FirewallError("Windows Firewall returned an empty address list.")
-
-    try:
-        rule = json.loads(output)
-    except json.JSONDecodeError as exc:
-        raise FirewallError("Could not parse the Windows Firewall address list.") from exc
-
-    if not isinstance(rule, dict) or not isinstance(rule.get("exists"), bool):
-        raise FirewallError("Windows Firewall returned an invalid rule response.")
-    if not rule["exists"]:
-        raise FirewallRuleNotFound(f"Firewall rule '{RULE_NAME}' was not found.")
-
-    addresses = rule.get("addresses")
-    if addresses is None or addresses == "Any":
-        return []
-    if isinstance(addresses, str):
-        addresses = [addresses]
-    if not isinstance(addresses, list) or not all(isinstance(item, str) for item in addresses):
-        raise FirewallError("Windows Firewall returned an invalid address list.")
-    if "Any" in addresses:
-        return []
-    return addresses
+def _rule_exists() -> bool:
+    return _netsh("show", "rule", f"name={RULE_NAME}", check=False).returncode == 0
 
 
-def _set_blocked_ips(addresses: list[str]) -> None:
-    canonical_addresses = [str(ipaddress.ip_address(address)) for address in addresses]
-    if not canonical_addresses:
-        _run_powershell(
-            f"Disable-NetFirewallRule -DisplayName '{RULE_NAME}' -ErrorAction Stop; "
-            f"Set-NetFirewallRule -DisplayName '{RULE_NAME}' "
-            "-RemoteAddress 'Any' -ErrorAction Stop"
-        )
-        return
+def _blocked_in_db() -> set[str]:
+    from app.database import SessionLocal
+    from app.models import BlacklistIP
 
-    address_list = ",".join(f"'{address}'" for address in canonical_addresses)
-    script = (
-        f"Set-NetFirewallRule -DisplayName '{RULE_NAME}' "
-        f"-RemoteAddress @({address_list}) -ErrorAction Stop; "
-        f"Enable-NetFirewallRule -DisplayName '{RULE_NAME}' -ErrorAction Stop"
-    )
-    _run_powershell(script)
+    with SessionLocal() as db:
+        rows = db.query(BlacklistIP.ip_address).filter(BlacklistIP.status_active.is_(True)).all()
+    ips = set()
+    for (ip,) in rows:
+        try:
+            ips.add(str(ipaddress.ip_address(ip)))
+        except ValueError:
+            logger.warning("Bỏ qua IP không hợp lệ trong blacklist: %s", ip)
+    return ips
 
 
-_lock = threading.Lock()  # các thao tác sửa rule phải chạy lần lượt (đọc-sửa-ghi cùng 1 rule)
-
-
-def _apply(ip_address: str, add: bool) -> bool:
-    """Thêm/bớt 1 IP khỏi rule bằng ĐÚNG 1 lần gọi PowerShell (trước đây 4 lần ≈ 5-8 giây)."""
-    address = str(ipaddress.ip_address(ip_address))
-    script = (
-        f"$n = '{RULE_NAME}'; $ip = '{address}'; $add = ${str(add).lower()}; "
-        "$r = Get-NetFirewallRule -DisplayName $n -ErrorAction SilentlyContinue; "
-        "if ($null -eq $r) { "
-        "  if ($add) { New-NetFirewallRule -DisplayName $n -Direction Inbound -Action Block "
-        "    -RemoteAddress @($ip) -Protocol Any -Profile Any -Enabled True | Out-Null }; "
-        "  return }; "
-        "$cur = @($r | Get-NetFirewallAddressFilter | Select-Object -ExpandProperty RemoteAddress "
-        "  | Where-Object { $_ -ne 'Any' }); "
-        "$new = @($cur | Where-Object { $_ -ne $ip }); "
-        "if ($add) { $new = $new + $ip }; "
-        "if ($new.Count -eq 0) { "
-        "  Set-NetFirewallRule -DisplayName $n -RemoteAddress 'Any'; Disable-NetFirewallRule -DisplayName $n "
-        "} else { "
-        "  Set-NetFirewallRule -DisplayName $n -RemoteAddress $new; Enable-NetFirewallRule -DisplayName $n }"
-    )
+def _apply(desired: set[str]) -> None:
+    """Đặt rule chặn đúng bằng tập `desired` (rỗng -> tắt rule)."""
     with _lock:
-        _run_powershell(script)
-    return True
+        exists = _rule_exists()
+        if desired:
+            remote = ",".join(sorted(desired))
+            if exists:
+                _netsh("set", "rule", f"name={RULE_NAME}", "new", f"remoteip={remote}", "enable=yes")
+            else:
+                _netsh(
+                    "add", "rule", f"name={RULE_NAME}", "dir=in", "action=block",
+                    f"remoteip={remote}", "protocol=any", "profile=any", "enable=yes",
+                )
+        elif exists:
+            _netsh("set", "rule", f"name={RULE_NAME}", "new", "remoteip=any", "enable=no")
 
 
 def block_ip(ip_address: str) -> bool:
     try:
-        return _apply(ip_address, True)
+        ip = str(ipaddress.ip_address(ip_address))
+        _apply(_blocked_in_db() | {ip})
+        return True
     except (ValueError, FirewallError) as exc:
         logger.error("Could not block IP %s in Windows Firewall: %s", ip_address, exc)
         return False
@@ -137,19 +92,9 @@ def block_ip(ip_address: str) -> bool:
 
 def unblock_ip(ip_address: str) -> bool:
     try:
-        return _apply(ip_address, False)
+        ip = str(ipaddress.ip_address(ip_address))
+        _apply(_blocked_in_db() - {ip})
+        return True
     except (ValueError, FirewallError) as exc:
         logger.error("Could not unblock IP %s in Windows Firewall: %s", ip_address, exc)
-        return False
-
-
-def is_ip_blocked(ip_address: str) -> bool:
-    try:
-        address = str(ipaddress.ip_address(ip_address))
-        try:
-            return address in get_current_blocked_ips()
-        except FirewallRuleNotFound:
-            return False
-    except (ValueError, FirewallError) as exc:
-        logger.error("Could not check IP %s in Windows Firewall: %s", ip_address, exc)
         return False
